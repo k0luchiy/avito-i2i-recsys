@@ -164,6 +164,12 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="не вычислять derived-признаки: кэши уже содержат финальный набор",
     )
+    parser.add_argument(
+        "--extra-cache",
+        action="append",
+        default=[],
+        help="доп. train-кэш в формате CUTOFF_HOURS=PATH (можно несколько раз)",
+    )
     args = parser.parse_args(argv)
 
     t0 = time.time()
@@ -224,6 +230,35 @@ def main(argv: list[str] | None = None) -> int:
     gs_parts: list[np.ndarray] = [gs_base] if gs_base is not None else []
 
     mc_cutoffs: list[int] = []
+
+    def add_extra_cache(h: int, extra_path: Path, j: int) -> None:
+        if args.no_derived:
+            extra_meta_path = extra_path.with_suffix(extra_path.suffix + ".meta.json")
+            extra_meta = json.loads(extra_meta_path.read_text(encoding="utf-8"))
+            if list(extra_meta["feature_cols"]) != list(feature_cols):
+                raise SystemExit(
+                    f"feature_cols кэша {extra_path} не совпадает с базовым"
+                )
+            idx_e, y_e, gs_e = _arrow_sample_plan(
+                extra_path, max_neg, seed + 1000 + j
+            )
+            arrow_plans.append((extra_path, h, idx_e, y_e, gs_e))
+        else:
+            extra_df, _ = _prepare_cache(extra_path, derived, feature_cols)
+            X_e, y_e, gs_e = _sample_frame(
+                extra_df, feature_cols, max_neg, seed + 1000 + j
+            )
+            del extra_df
+            X_parts.append(X_e)
+            y_parts.append(y_e)
+            gs_parts.append(gs_e)
+        print(
+            f"[train-final] extra cutoff {h}: rows={len(y_e)} groups={len(gs_e)} "
+            f"({time.time() - t0:.1f}s)",
+            flush=True,
+        )
+        mc_cutoffs.append(h)
+
     if args.multicutoff:
         mc = cfg.get("multicutoff")
         if not mc:
@@ -233,35 +268,12 @@ def main(argv: list[str] | None = None) -> int:
         for j, h_raw in enumerate(cutoffs_raw):
             h = int(h_raw)
             spec = train_caches[h] if h in train_caches else train_caches[str(h)]
-            extra_path = _resolve_work(spec["cache"])
-            if args.no_derived:
-                extra_meta_path = extra_path.with_suffix(
-                    extra_path.suffix + ".meta.json"
-                )
-                extra_meta = json.loads(extra_meta_path.read_text(encoding="utf-8"))
-                if list(extra_meta["feature_cols"]) != list(feature_cols):
-                    raise SystemExit(
-                        f"feature_cols кэша {extra_path} не совпадает с базовым"
-                    )
-                idx_e, y_e, gs_e = _arrow_sample_plan(
-                    extra_path, max_neg, seed + 1000 + j
-                )
-                arrow_plans.append((extra_path, h, idx_e, y_e, gs_e))
-            else:
-                extra_df, _ = _prepare_cache(extra_path, derived, feature_cols)
-                X_e, y_e, gs_e = _sample_frame(
-                    extra_df, feature_cols, max_neg, seed + 1000 + j
-                )
-                del extra_df
-                X_parts.append(X_e)
-                y_parts.append(y_e)
-                gs_parts.append(gs_e)
-            print(
-                f"[train-final] extra cutoff {h}: rows={len(y_e)} groups={len(gs_e)} "
-                f"({time.time() - t0:.1f}s)",
-                flush=True,
-            )
-            mc_cutoffs.append(h)
+            add_extra_cache(h, _resolve_work(spec["cache"]), j)
+    for raw in args.extra_cache:
+        if "=" not in str(raw):
+            raise SystemExit(f"--extra-cache ожидает CUTOFF=PATH, получено {raw!r}")
+        h_s, path_s = str(raw).split("=", 1)
+        add_extra_cache(int(h_s), _resolve_work(path_s), len(mc_cutoffs))
 
     if args.no_derived:
         total_rows = sum(len(plan[3]) for plan in arrow_plans)

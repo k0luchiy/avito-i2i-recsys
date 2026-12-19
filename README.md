@@ -17,6 +17,9 @@ item-to-item рекомендательную систему по логу со�
 > `0.170879`/`0.423265`; `H-038` — `0.168094`/`0.422722`; `H-036` —
 > `0.167078`; `H-034` — `0.165893`; `H-031` — `0.151521`. `H-049` (top-200) —
 > `0.175993`/`0.448368` (Recall значимо выше, NDCG в пределах шума).
+> `H-050` (recency) — переобучение с отсечками до `-24ч`: holdout `T0=-24ч`
+> `0.155931` против `0.154254` у `H-048` (Δ `+0.00168`, CI > 0),
+> платформенный `answer.csv` пересобран на `H-050`.
 > `answer.csv` и `answer_extra.csv` проходят `tools/validate_answer.py`.
 
 ## Документация
@@ -146,14 +149,20 @@ uv run python tools/validate_answer.py answer.csv --requests requests.parquet
 | `E-20261219-archive-retrieval-top100` | H-047 | 0.172449 | **0.443980** | inconclusive (пул top-150: Recall +0.0071 значим, NDCG в пределах шума) |
 | `E-20261219-multicutoff-top150` | H-048 | **0.176040** | 0.444711 | **accepted** (multi-cutoff + top-150: лучший NDCG и Recall@100) |
 | `E-20261219-multicutoff-top200` | H-049 | 0.175993 | **0.448368** | inconclusive (top-200: Recall +0.0037 значим, NDCG в пределах шума) |
+| `E-20261219-recency-retrain` | H-050 | **0.155931*** | 0.384856* | **accepted** (holdout `T0=-24ч`: ΔNDCG +0.00168, CI > 0; финальные модели с отсечками до `-24ч`) |
+
+\* Метрики `H-050` указаны на holdout `T0=-24ч` (baseline `H-048` там же —
+`0.154254`/`0.384421`); на стандартной `T0=-96ч` лучший результат остаётся
+`H-048` (`0.176040`/`0.444711`), но платформенный тест ближе по времени к
+свежим отсечкам.
 
 ## Финальный инференс
 
-`answer.csv` для `requests.parquet` сгенерирован финальным ранкером `H-048`
+`answer.csv` для `requests.parquet` сгенерирован финальным ранкером `H-050`
 (свежий общий `S = 0`, 5 базовых источников + short24 RRF + архивно-messaged
 retrieval top-100, short-graph, 6ч/12ч activity и liveness-признаки; ансамбль
-`H-031` веса `0.5/0.25/1.0`; 161 признак; модели обучены на 4 отсечках
-`-168/-144/-120/-96ч`):
+`H-031` веса `0.5/0.25/1.0`; 161 признак; модели обучены на 7 отсечках
+`-168/-144/-120/-96/-72/-48/-24ч` — вся доступная история до 0):
 
 ```bash
 # 1) short24 RRF-кандидаты для тестовых запросов (S=0, веса exp=1.0 / i2i=0.5)
@@ -171,15 +180,18 @@ uv run python tools/combine_extra_rankings.py \
   --secondary artifacts/cluster_upload/archive_msg_requests_top100.npz \
   --top-primary 50 --top-secondary 100 \
   --out artifacts/cluster_upload/archive100_short50_rrf_requests_top150.npz
-# 4) обучение финальных моделей H-048 на 4 отсечках (кэши H-047 + ранние отсечки)
+# 4) обучение финальных моделей H-050 на 7 отсечках (4 старые + -72/-48/-24)
 PYTHONPATH=src uv run python tools/train_final_ranker.py \
-  configs/E-20261219-multicutoff-top150/config.py --models-dir artifacts/models/h048 \
-  --multicutoff --base-cache artifacts/cluster_upload/h047_full161.parquet --no-derived
-# 5) инференс H-048 на requests.parquet
+  configs/E-20261219-recency-retrain/config.py --models-dir artifacts/models/h050_final \
+  --multicutoff --base-cache artifacts/cluster_upload/h047_full161.parquet \
+  --extra-cache=-72=artifacts/cluster_upload/h050_t72_full161.parquet \
+  --extra-cache=-48=artifacts/cluster_upload/h050_t48_full161.parquet \
+  --extra-cache=-24=artifacts/cluster_upload/h050_t24_full161.parquet --no-derived
+# 5) инференс H-050 на requests.parquet
 PYTHONPATH=src uv run python tools/evaluate_ranker.py \
-  configs/E-20261219-multicutoff-top150/config.py \
+  configs/E-20261219-recency-retrain/config.py \
   --infer-requests requests.parquet --test-cache cache/requests_h048_infer.parquet \
-  --models-dir artifacts/models/h048 --output answer.csv --top-out 10 \
+  --models-dir artifacts/models/h050_final --output answer.csv --top-out 10 \
   --set candidates.extra_ranking.path=artifacts/cluster_upload/archive100_short50_rrf_requests_top150.npz
 uv run python tools/validate_answer.py answer.csv --requests requests.parquet --max-size-mb 5
 
@@ -188,7 +200,7 @@ uv run python tools/predict.py --output ""
 uv run python tools/validate_answer.py answer_extra.csv --requests requests_extra.parquet
 ```
 
-- `answer.csv` — 31 038 запросов, ~4,0 МБ, валиден (**H-048 ранкер**, `S = 0`, 2026-12-19);
+- `answer.csv` — 31 038 запросов, ~4,0 МБ, валиден (**H-050 ранкер**, `S = 0`, 2026-12-19);
 - `answer_extra.csv` — 539 098 запросов, 69,65 МБ, валиден (свежий `S = 0`, recent-popularity 24ч);
 - время полного эвристического прогона `predict.py` ~211 с; подробности — в `docs/production.md`.
 
