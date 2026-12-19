@@ -1,0 +1,24 @@
+# Сырые данные соревнования (не коммитим; только корневой data/)
+/data/*
+!/data/README.md
+
+# Окружение и кэши Python
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Артефакты экспериментов: снапшоты, модели, запуски, временные сабмиты
+artifacts/
+runs/
+mlruns/
+submissions/
+*.tmp
+*.log
+
+# IDE / ОС
+.idea/
+.vscode/
+.DS_Store
