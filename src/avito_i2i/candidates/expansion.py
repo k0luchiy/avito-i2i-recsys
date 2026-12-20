@@ -18,6 +18,7 @@ _EMPTY_TABLE_SCHEMA = {
     "exp_score": pl.Float64,
     "exp_support": pl.UInt32,
     "exp_max_cnt": pl.UInt32,
+    "exp_max_co_weight": pl.Float64,
     "rank_exp": pl.UInt32,
 }
 
@@ -125,11 +126,17 @@ def build_history_expansion_table(
         exp = exp.with_columns(
             (pl.col("hw") * pl.col(edge_col).cast(pl.Float64).log1p()).alias("w")
         )
-        agg = exp.group_by(["request_id", "cand_item_id"]).agg(
+        has_co_weight = "co_weight" in exp.columns
+        agg_exprs = [
             pl.col("w").sum().alias("exp_score"),
             pl.len().alias("exp_support"),
             pl.col("co_count").max().alias("exp_max_cnt"),
-        )
+        ]
+        if has_co_weight:
+            agg_exprs.append(pl.col("co_weight").max().alias("exp_max_co_weight"))
+        agg = exp.group_by(["request_id", "cand_item_id"]).agg(agg_exprs)
+        if not has_co_weight:
+            agg = agg.with_columns(pl.lit(0.0).alias("exp_max_co_weight"))
         req_chunk = req_meta.filter(pl.col("request_id").is_in(chunk_rids))
         agg = agg.join(req_chunk, on="request_id", how="inner")
         agg = agg.filter(pl.col("cand_item_id") != pl.col("anchor_item_id"))
@@ -156,6 +163,7 @@ def build_history_expansion_table(
                     "exp_score",
                     "exp_support",
                     "exp_max_cnt",
+                    "exp_max_co_weight",
                     "rank_exp",
                 ]
             )

@@ -176,6 +176,9 @@ def main(argv: list[str] | None = None) -> int:
     cfg = load_config(args.config)
     ranker_cfg = cfg["ranker"]
     exp_id = str(cfg.get("experiment", {}).get("id", ""))
+    base_cutoff = int(
+        round(float(cfg.get("candidates", {}).get("cutoff_hours", -96)))
+    )
     cache_path = (
         _resolve_work(args.base_cache) if args.base_cache else _resolve_cache(ranker_cfg)
     )
@@ -204,7 +207,7 @@ def main(argv: list[str] | None = None) -> int:
         seed = int(ranker_cfg.get("seed", 42))
         max_neg = int(ranker_cfg.get("max_negatives_per_request", 50))
         idx_b, y_b, gs_b = _arrow_sample_plan(cache_path, max_neg, seed)
-        arrow_plans.append((cache_path, -96, idx_b, y_b, gs_b))
+        arrow_plans.append((cache_path, base_cutoff, idx_b, y_b, gs_b))
         X_base = y_base = gs_base = None
     else:
         import polars as pl
@@ -301,7 +304,7 @@ def main(argv: list[str] | None = None) -> int:
     q = np.repeat(np.arange(len(group_sizes), dtype=np.int64), group_sizes)
     print(
         f"[train-final] rows={len(y)} groups={len(group_sizes)} "
-        f"cutoffs={mc_cutoffs or [-96]} ({time.time() - t0:.1f}s)",
+        f"cutoffs={mc_cutoffs or [base_cutoff]} ({time.time() - t0:.1f}s)",
         flush=True,
     )
 

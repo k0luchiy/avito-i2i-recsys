@@ -40,8 +40,13 @@ def _resolve(value: str) -> Path:
     return p if p.is_absolute() else ROOT / p
 
 
-def _sample_extra_pool(pool, *, max_neg: int, seed: int):
-    """Оставить все запросы с positive и случайно проредить негативы до max_neg."""
+def _sample_extra_pool_meta(pool, *, max_neg: int, seed: int):
+    """Оставить все запросы с positive и случайно проредить негативы до max_neg.
+
+    Возвращает X, y, group_sizes, user_ids (по строкам), qidx (по строкам) —
+    метаданные нужны, чтобы исключать пользователей валидационного фолда при
+    multi-cutoff обучении (строгий user-GroupKFold).
+    """
     y = np.asarray(pool.rel, dtype=np.int32)
     q = np.asarray(pool.qidx, dtype=np.int64)
     pos_q = np.unique(q[y == 1])
@@ -65,9 +70,18 @@ def _sample_extra_pool(pool, *, max_neg: int, seed: int):
     idx = idx[order]
     y_k = y_k[order]
     q_k = q_k[order]
+    user_k = np.asarray(pool.user_id, dtype=np.int64)[idx]
     _, group_sizes = np.unique(q_k, return_counts=True)
     X_s = np.ascontiguousarray(pool.X[idx], dtype=np.float32)
-    return X_s, y_k.astype(np.int32), group_sizes.astype(np.int32)
+    return X_s, y_k.astype(np.int32), group_sizes.astype(np.int32), user_k, q_k
+
+
+def _sample_extra_pool(pool, *, max_neg: int, seed: int):
+    """Backward-compatible обёртка без user/qidx метаданных."""
+    X_s, y_k, group_sizes, _, _ = _sample_extra_pool_meta(
+        pool, max_neg=max_neg, seed=seed
+    )
+    return X_s, y_k, group_sizes
 
 
 def _train_lightgbm(X: np.ndarray, y: np.ndarray, group_sizes: np.ndarray, spec: dict, *, n_jobs: int, k_ndcg: int = 10):
@@ -184,17 +198,17 @@ def main(argv: list[str] | None = None) -> int:
     )
     print(f"[mc] folds built ({time.time() - t0:.1f}s)", flush=True)
 
-    # Загружаем и сэмплируем ранние отсечки один раз (одинаково для всех фолдов).
-    extra_Xs: list[np.ndarray] = []
-    extra_ys: list[np.ndarray] = []
-    extra_groupsize_list: list[np.ndarray] = []
+    # Загружаем и сэмплируем ранние отсечки один раз (одинаково для всех фолдов),
+    # но с user_id/qidx, чтобы в каждом фолде исключить пользователей val-фолда
+    # (строгий user-GroupKFold без пересечения пользователей).
+    extra_chunks: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
     cutoffs = [int(x) for x in mc.get("train_cutoffs", [])]
     for j, h in enumerate(cutoffs):
         spec = mc["train_caches"][h]
         p = load_pool(_resolve(spec["cache"]), meta_path=_resolve(spec["meta"]))
         if list(p.feature_cols) != list(val_pool.feature_cols):
             raise SystemExit(f"feature_cols cutoff {h} не совпадают с val")
-        X_s, y_s, gs_s = _sample_extra_pool(
+        X_s, y_s, gs_s, user_s, q_s = _sample_extra_pool_meta(
             p, max_neg=max_neg, seed=seed + 1000 + j
         )
         print(
@@ -202,17 +216,8 @@ def main(argv: list[str] | None = None) -> int:
             f"({time.time() - t0:.1f}s)",
             flush=True,
         )
-        extra_Xs.append(X_s)
-        extra_ys.append(y_s)
-        extra_groupsize_list.append(gs_s)
+        extra_chunks.append((X_s, y_s, user_s, q_s))
         del p
-
-    extra_X = np.concatenate(extra_Xs, axis=0) if extra_Xs else None
-    extra_y = np.concatenate(extra_ys, axis=0) if extra_ys else None
-    extra_group_sizes = (
-        np.concatenate(extra_groupsize_list, axis=0) if extra_groupsize_list else None
-    )
-    del extra_Xs, extra_ys, extra_groupsize_list
 
     models = list(ranker.get("models", []))
     if args.only_model:
@@ -237,12 +242,35 @@ def main(argv: list[str] | None = None) -> int:
             tf = time.time()
             tr_idx, tr_y, tr_q, base_group_sizes, va_idx = fold_samples[fold]
             base_X = np.ascontiguousarray(val_X[tr_idx], dtype=np.float32)
-            if extra_X is not None:
-                X_tr = np.concatenate([base_X, extra_X], axis=0)
-                y_tr = np.concatenate([tr_y, extra_y], axis=0)
-                group_sizes = np.concatenate(
-                    [base_group_sizes, extra_group_sizes], axis=0
+            if extra_chunks:
+                val_users_fold = np.unique(
+                    np.asarray(val_pool.user_id[fold_arr == fold], dtype=np.int64)
                 )
+                extra_Xs_fold: list[np.ndarray] = []
+                extra_ys_fold: list[np.ndarray] = []
+                extra_gs_fold: list[np.ndarray] = []
+                for X_e, y_e, user_e, q_e in extra_chunks:
+                    keep = ~np.isin(user_e, val_users_fold)
+                    if not keep.any():
+                        continue
+                    y_k = y_e[keep]
+                    q_k = q_e[keep]
+                    # Строки отсортированы по qidx; keep сохраняет порядок групп.
+                    _, gs_k = np.unique(q_k, return_counts=True)
+                    extra_Xs_fold.append(np.ascontiguousarray(X_e[keep], dtype=np.float32))
+                    extra_ys_fold.append(y_k)
+                    extra_gs_fold.append(gs_k.astype(np.int32))
+                if extra_Xs_fold:
+                    X_tr = np.concatenate([base_X] + extra_Xs_fold, axis=0)
+                    y_tr = np.concatenate([tr_y] + extra_ys_fold, axis=0)
+                    group_sizes = np.concatenate(
+                        [base_group_sizes] + extra_gs_fold, axis=0
+                    )
+                    del extra_Xs_fold, extra_ys_fold, extra_gs_fold
+                else:
+                    X_tr = base_X
+                    y_tr = tr_y
+                    group_sizes = base_group_sizes
             else:
                 X_tr = base_X
                 y_tr = tr_y

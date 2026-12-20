@@ -55,17 +55,58 @@ def _zscore(qidx: np.ndarray, scores: np.ndarray) -> np.ndarray:
     return (sc - mean[qidx]) / std[qidx]
 
 
-def _blend(qidx: np.ndarray, oof: dict[str, np.ndarray], weights: dict[str, float]) -> np.ndarray:
+def _rank_pct(qidx: np.ndarray, scores: np.ndarray) -> np.ndarray:
+    """Внутризапросный percentile-rank (1.0 = лучшее значение, меньше = хуже)."""
+    sc = np.asarray(scores, dtype=np.float64)
+    n = len(qidx)
+    order = np.lexsort((np.arange(n), -sc, qidx))
+    q_sorted = qidx[order]
+    out = np.empty(n, dtype=np.float64)
+    starts = np.flatnonzero(np.r_[True, q_sorted[1:] != q_sorted[:-1]])
+    ends = np.r_[starts[1:], n]
+    for s, e in zip(starts, ends):
+        cnt = e - s
+        # order[s:e] идёт от лучшего score к худшему: 1.0, ..., 1/cnt.
+        out[order[s:e]] = (cnt - np.arange(cnt, dtype=np.float64)) / max(cnt, 1)
+    return out
+
+
+def _softmax_by_query(qidx: np.ndarray, scores: np.ndarray, temperature: float = 1.0) -> np.ndarray:
+    sc = np.asarray(scores, dtype=np.float64)
+    nq = int(qidx.max()) + 1 if len(qidx) else 0
+    maxes = np.full(nq, -np.inf, dtype=np.float64)
+    np.maximum.at(maxes, qidx, sc)
+    temp = max(float(temperature), 1e-6)
+    exps = np.exp((sc - maxes[qidx]) / temp)
+    sums = np.bincount(qidx, weights=exps, minlength=nq)
+    return exps / np.maximum(sums[qidx], 1e-12)
+
+
+def _blend(
+    qidx: np.ndarray,
+    oof: dict[str, np.ndarray],
+    weights: dict[str, float],
+    *,
+    method: str = "zscore_avg",
+) -> np.ndarray:
     total = float(sum(float(w) for w in weights.values()))
     if total <= 0:
         raise ValueError("Сумма весов бленда должна быть > 0")
+    if method not in ("zscore_avg", "rank_pct", "softmax_avg"):
+        raise ValueError(f"Неизвестный метод бленда: {method!r}")
     z = np.zeros(len(qidx), dtype=np.float64)
     for name, weight in weights.items():
         if float(weight) == 0.0:
             continue
         if name not in oof:
             raise KeyError(f"Нет OOF для модели {name!r}; доступно: {sorted(oof)}")
-        z += float(weight) * _zscore(qidx, oof[name])
+        if method == "zscore_avg":
+            part = _zscore(qidx, oof[name])
+        elif method == "rank_pct":
+            part = _rank_pct(qidx, oof[name])
+        else:
+            part = _softmax_by_query(qidx, oof[name])
+        z += float(weight) * part
     return (z / total).astype(np.float32)
 
 
@@ -144,11 +185,13 @@ def main(argv: list[str] | None = None) -> int:
     for spec in blends:
         name = str(spec["name"])
         weights = {str(k): float(v) for k, v in spec["weights"].items()}
-        scores = _blend(qidx, oof, weights)
+        method = str(spec.get("method", "zscore_avg"))
+        scores = _blend(qidx, oof, weights, method=method)
         pq = compute_per_query_metrics(pool, val_targets, val_requests, scores)
         summary = summarize_metrics(pq)
         item = {
             "weights": weights,
+            "method": method,
             "summary": summary,
             "elapsed_s": float(time.time() - t0),
         }

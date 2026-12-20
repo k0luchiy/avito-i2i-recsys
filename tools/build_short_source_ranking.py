@@ -95,6 +95,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     req_ids = [str(x) for x in req["request_id"].to_list()]
     out = np.full((len(req_ids), int(args.top_k)), -1, dtype=np.int32)
+    out_scores = np.zeros((len(req_ids), int(args.top_k)), dtype=np.float32)
     w_exp = float(args.exp_weight)
     w_i2i = float(args.i2i_weight)
     if w_exp <= 0 or w_i2i <= 0:
@@ -107,17 +108,19 @@ def main(argv: list[str] | None = None) -> int:
         for r, it in enumerate(i2i_ranks.get(rid, []), start=1):
             it_i = int(it)
             scores[it_i] = scores.get(it_i, 0.0) + w_i2i / (60.0 + r)
-        row = [it for it, _ in sorted(scores.items(), key=lambda x: (-x[1], x[0]))][
-            : int(args.top_k)
-        ]
+        ordered = sorted(scores.items(), key=lambda x: (-x[1], x[0]))[: int(args.top_k)]
+        row = [it for it, _ in ordered]
+        row_scores = [sc for _, sc in ordered]
         if row:
             out[i, : len(row)] = np.asarray(row, dtype=np.int32)
+            out_scores[i, : len(row_scores)] = np.asarray(row_scores, dtype=np.float32)
     out_path = resolve(args.out)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     np.savez_compressed(
         out_path,
         request_ids=np.asarray(req_ids, dtype=object),
         items=out,
+        scores=out_scores,
     )
     print(
         f"[short-source] requests={len(req_ids)} exp={exp_info} "

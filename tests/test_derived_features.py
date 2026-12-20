@@ -40,6 +40,8 @@ def _synthetic_pool() -> tuple[pl.DataFrame, list[str]]:
         # учитываться в n_sources / n_strong_sources / rr_max / rr_sum.
         "in_shortsrc": [1, 0, 0, 0, 0, 0, 0, 0],
         "shortsrc_rr": [0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        "in_arch": [0, 0, 0, 1, 0, 0, 0, 0],
+        "arch_rr": [0.0, 0.0, 0.0, 0.7, 0.0, 0.0, 0.0, 0.0],
         "in_exp24": [0, 1, 0, 0, 0, 0, 0, 0],
         "rank_exp24": [100000, 5, 100000, 100000, 100000, 100000, 100000, 100000],
         "in_i2i24": [0, 0, 0, 0, 1, 0, 0, 0],
@@ -68,5 +70,46 @@ def test_add_derived_features_no_nulls_and_no_raw_ids():
     # В строке 1 in_exp + in_exp24 дают два сильных источника.
     assert out["n_strong_sources"].to_list()[1] == 2.0
     assert max(out["n_sources"].to_list()) == 2.0
-    # rr_max/rr_sum должны учитывать shortsrc_rr и rank_exp24/rank_i2i24.
+    # rr_max/rr_sum должны учитывать shortsrc_rr и rank_exp24/rank_i2i24,
+    # а новый независимый источник (in_arch/arch_rr) — динамически.
     assert out["rr_max"].to_list()[1] >= 1.0 / (1.0 + 5.0)
+    assert out["n_sources"].to_list()[3] == 2.0
+    assert out["rr_max"].to_list()[3] >= 0.699
+
+
+def test_add_derived_features_v5_liveness_derived():
+    pool, base_cols = _synthetic_pool()
+    n = pool.height
+    liveness = {
+        "item_views_3h": [1.0, 2.0, 0.0, 5.0] * 2,
+        "item_views_6h": [2.0, 2.0, 1.0, 6.0] * 2,
+        "item_views_24h": [10.0, 100.0, 20.0, 5.0] * 2,
+        "item_views_168h": [40.0, 300.0, 80.0, 20.0] * 2,
+        "item_views_all": [100.0, 500.0, 200.0, 50.0] * 2,
+        "item_msgs_3h": [0.0, 1.0, 0.0, 2.0] * 2,
+        "item_msgs_24h": [1.0, 10.0, 2.0, 0.0] * 2,
+        "item_msgs_all": [1.0, 10.0, 2.0, 0.0] * 2,
+        "item_views_unique_24h": [8.0, 70.0, 15.0, 4.0] * 2,
+        "item_views_unique_168h": [30.0, 200.0, 60.0, 15.0] * 2,
+        "item_msgs_unique_24h": [1.0, 9.0, 2.0, 0.0] * 2,
+        "item_views_per_user_24h": [1.25, 1.43, 1.33, 1.25] * 2,
+        "item_msgs_per_user_all": [0.10, 0.20, 0.10, 0.0] * 2,
+        "item_msgs_age_last_h": [72.0, 5.0, 20.0, 9999.0] * 2,
+        "item_age_last_h": [10.0, 2.0, 5.0, 30.0] * 2,
+        "anchor_age_last_h": [20.0, 20.0, 20.0, 20.0] * 2,
+        "anchor_views_per_user_24h": [1.5, 1.5, 1.5, 1.5] * 2,
+        "anchor_msgs_age_last_h": [10.0, 10.0, 10.0, 10.0] * 2,
+        "item_views_accel_3_24": [0.1, 0.02, 0.0, 1.0] * 2,
+        "item_views_accel_24_168": [0.25, 0.33, 0.25, 0.25] * 2,
+    }
+    assert all(len(v) == n for v in liveness.values())
+    pool = pool.with_columns([pl.Series(k, v, dtype=pl.Float64) for k, v in liveness.items()])
+    out, new_names = _add_derived_features(pool, base_cols, "v5")
+    assert "item_msgs_3h_per_view_3h" in new_names
+    assert "item_msgs_age_last_rank_pct_q" in new_names
+    assert "item_return_views_24h" in new_names
+    for name in new_names:
+        assert out[name].null_count() == 0
+        assert out[name].is_finite().all()
+    # item_return_views_24h = views - unique, clipped >= 0.
+    assert out["item_return_views_24h"].to_list()[0] == 2.0

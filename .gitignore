@@ -1,4 +1,4 @@
-# Сырые данные соревнования (не коммитим; только корневой data/)
+# Сырые данные соревнования (не коммитим; только корневой data/README.md)
 /data/*
 !/data/README.md
 
@@ -6,9 +6,12 @@
 .venv/
 __pycache__/
 *.py[cod]
+*.egg-info/
 .pytest_cache/
 .ruff_cache/
 .mypy_cache/
+.coverage
+htmlcov/
 
 # Артефакты экспериментов: снапшоты, модели, запуски, временные сабмиты
 artifacts/
@@ -17,6 +20,10 @@ mlruns/
 submissions/
 *.tmp
 *.log
+
+# Локальные черновики/экспорты, не относящиеся к решению
+project_export.md
+reply_*.txt
 
 # IDE / ОС
 .idea/

@@ -42,6 +42,7 @@ def _build_seed_table(
     msg_boost: float,
     recency_weight: float,
     count_weight: float,
+    anchor_seed_weight: float = 1.0,
 ) -> pl.DataFrame:
     users = requests["user_id"].unique().to_list()
     max_t = int(requests["anchor_view_offset_us"].max())
@@ -107,7 +108,7 @@ def _build_seed_table(
         [
             "request_id",
             pl.col("anchor_item_id").alias("seed_item_id"),
-            pl.lit(1.0).alias("hw"),
+            pl.lit(float(anchor_seed_weight)).alias("hw"),
         ]
     )
     return pl.concat([seeds, anchor_seeds], how="vertical")
@@ -153,6 +154,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--degree-alpha", type=float, default=None)
     parser.add_argument("--degree-beta", type=float, default=None)
     parser.add_argument("--top-k", type=int, default=None)
+    parser.add_argument(
+        "--anchor-seed-weight",
+        type=float,
+        default=None,
+        help="вес опорного anchor как seed (по умолчанию из config.probe)",
+    )
     parser.add_argument("--out-dir", default=None)
     args = parser.parse_args(argv)
 
@@ -173,6 +180,8 @@ def main(argv: list[str] | None = None) -> int:
         probe["degree_alpha"] = args.degree_alpha
     if args.degree_beta is not None:
         probe["degree_beta"] = args.degree_beta
+    if args.anchor_seed_weight is not None:
+        probe["anchor_seed_weight"] = args.anchor_seed_weight
     top_k = int(args.top_k or probe.get("top_k", 100))
     cutoff_hours = float(probe.get("cutoff_hours", -96))
     snapshot_lag_hours = float(probe.get("snapshot_lag_hours", 0))
@@ -207,6 +216,7 @@ def main(argv: list[str] | None = None) -> int:
         msg_boost=float(probe.get("msg_boost", 4.0)),
         recency_weight=float(probe.get("recency_weight", 3.0)),
         count_weight=float(probe.get("count_weight", 1.0)),
+        anchor_seed_weight=float(probe.get("anchor_seed_weight", 1.0)),
     )
     seed_items = seeds["seed_item_id"].unique().to_list()
     print(

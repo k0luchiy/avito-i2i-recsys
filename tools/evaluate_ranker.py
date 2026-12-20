@@ -33,6 +33,12 @@ from avito_i2i.candidates import (  # noqa: E402
 from avito_i2i.core.config import load_config  # noqa: E402
 from avito_i2i.core.paths import data_file, run_dir, work_dir  # noqa: E402
 from avito_i2i.data.loaders import load_catalog, load_first_message_pairs, load_requests  # noqa: E402
+from avito_i2i.features.group_affinity import (  # noqa: E402
+    CATALOG_GROUP_FEATURES,
+    LOCATION_AFFINITY_FEATURES,
+    build_catalog_group_stats,
+    build_user_location_affinity,
+)
 from avito_i2i.features.user_activity import (  # noqa: E402
     USER_ACTIVITY_FEATURES,
     build_user_activity_features,
@@ -88,11 +94,38 @@ def _rankings_rank_frame(rankings: dict[str, list[int]], col: str) -> pl.DataFra
     )
 
 
+def _extra_ranking_cfgs(cand_cfg: dict) -> list[dict]:
+    """Нормализовать extra_ranking: один dict или список независимых источников."""
+    if not isinstance(cand_cfg, dict):
+        return []
+    raw = cand_cfg.get("extra_rankings")
+    if raw is None:
+        raw = cand_cfg.get("extra_ranking")
+    if isinstance(raw, dict):
+        return [dict(raw)]
+    if isinstance(raw, (list, tuple)):
+        return [dict(x) for x in raw if isinstance(x, dict)]
+    return []
+
+
+_EXTRA_RANK_OPTIONAL_ARRAYS = {
+    "scores": "score",
+    "support": "support",
+    "max_cnt": "max_cnt",
+    "co_weight": "co_weight",
+}
+
+
 def _load_extra_ranking(
     cfg: dict,
     positive_requests: pl.DataFrame,
 ) -> tuple[dict[str, list[int]], pl.DataFrame]:
-    """Загрузить внешний top-K список кандидатов (npz: request_ids, items)."""
+    """Загрузить внешний top-K список кандидатов (npz: request_ids, items).
+
+    Поддерживает опциональные 2D-массивы `scores`, `support`, `max_cnt`,
+    `co_weight` (выровнены с `items`); они превращаются в колонки
+    `{prefix}_{suffix}` и далее попадают в признаки ранкера.
+    """
     path = Path(str(cfg["path"])).expanduser()
     if not path.is_absolute():
         path = ROOT / path
@@ -102,11 +135,18 @@ def _load_extra_ranking(
     z = np.load(path, allow_pickle=True)
     request_ids = [str(x) for x in z["request_ids"]]
     items = z["items"]
+    optional_arrays: dict[str, tuple[str, np.ndarray]] = {}
+    for key, suffix in _EXTRA_RANK_OPTIONAL_ARRAYS.items():
+        if key in z.files:
+            arr = np.asarray(z[key])
+            if arr.ndim == 2 and arr.shape[0] == items.shape[0]:
+                optional_arrays[suffix] = (key, arr)
     requested = set(str(x) for x in positive_requests["request_id"].to_list())
     rankings: dict[str, list[int]] = {}
     rid_flat: list[str] = []
     item_flat: list[int] = []
     rank_flat: list[int] = []
+    opt_flat: dict[str, list[float]] = {suffix: [] for suffix in optional_arrays}
     for ri, rid in enumerate(request_ids):
         if rid not in requested:
             continue
@@ -124,14 +164,20 @@ def _load_extra_ranking(
             rid_flat.append(rid)
             item_flat.append(it)
             rank_flat.append(len(picked))
+            for suffix, (_key, arr) in optional_arrays.items():
+                val = arr[ri, j] if j < arr.shape[1] else 0.0
+                if val is None or not np.isfinite(float(val)):
+                    val = 0.0
+                opt_flat[suffix].append(float(val))
         rankings[rid] = picked
-    feat = pl.DataFrame(
-        {
-            "request_id": rid_flat,
-            "item_id": pl.Series(item_flat, dtype=pl.Int32),
-            rank_col: pl.Series(rank_flat, dtype=pl.Int16),
-        }
-    )
+    feat_data: dict[str, object] = {
+        "request_id": rid_flat,
+        "item_id": pl.Series(item_flat, dtype=pl.Int32),
+        rank_col: pl.Series(rank_flat, dtype=pl.Int16),
+    }
+    for suffix, vals in opt_flat.items():
+        feat_data[f"{prefix}_{suffix}"] = pl.Series(vals, dtype=pl.Float32)
+    feat = pl.DataFrame(feat_data)
     return rankings, feat
 
 
@@ -213,7 +259,7 @@ def _add_derived_features(
     согласие источников, популярность/граф относительно anchor и кандидатов
     запроса, доли просмотров/избранного/сообщений.
     """
-    if version not in ("v3", "v4"):
+    if version not in ("v3", "v4", "v5"):
         raise ValueError(f"Неизвестная версия derived_features: {version!r}")
     required = {
         "request_id",
@@ -275,12 +321,16 @@ def _add_derived_features(
         1.0 / (1.0 + lo),
         1.0 / (1.0 + gr),
     ]
-    for prefix in ("rpop", "convpop", "shortsrc", "svd"):
-        flag_col = f"in_{prefix}"
+    handled_flags = set(base_flag_cols) | {"in_svd300", "in_exp24", "in_i2i24"}
+    for flag_col in sorted(pool.columns):
+        if not flag_col.startswith("in_") or flag_col in handled_flags:
+            continue
+        prefix = flag_col[len("in_") :]
         rr_col = f"{prefix}_rr"
-        if flag_col in pool.columns and rr_col in pool.columns:
+        if rr_col in pool.columns:
             base_flag_cols.append(flag_col)
             rr_terms.append(pl.col(rr_col).cast(pl.Float64))
+            handled_flags.add(flag_col)
     if "in_svd300" in pool.columns and "svd_rr300" in pool.columns:
         base_flag_cols.append("in_svd300")
         rr_terms.append(pl.col("svd_rr300").cast(pl.Float64))
@@ -443,6 +493,89 @@ def _add_derived_features(
                 ),
             }
         )
+    if version == "v5":
+        need_live = {
+            "item_views_3h",
+            "item_views_6h",
+            "item_views_24h",
+            "item_views_168h",
+            "item_views_all",
+            "item_msgs_3h",
+            "item_msgs_24h",
+            "item_msgs_all",
+            "item_views_unique_24h",
+            "item_views_unique_168h",
+            "item_msgs_unique_24h",
+            "item_views_per_user_24h",
+            "item_msgs_per_user_all",
+            "item_msgs_age_last_h",
+            "item_age_last_h",
+            "anchor_age_last_h",
+            "anchor_views_per_user_24h",
+            "anchor_msgs_age_last_h",
+            "item_views_accel_3_24",
+            "item_views_accel_24_168",
+        }
+        missing_live = sorted(need_live.difference(pool.columns))
+        if missing_live:
+            raise ValueError(f"derived_features=v5 требует колонки: {missing_live}")
+        iv3 = pl.col("item_views_3h").cast(pl.Float64).fill_null(0.0)
+        iv6 = pl.col("item_views_6h").cast(pl.Float64).fill_null(0.0)
+        iv24 = pl.col("item_views_24h").cast(pl.Float64).fill_null(0.0)
+        iv168 = pl.col("item_views_168h").cast(pl.Float64).fill_null(0.0)
+        im3 = pl.col("item_msgs_3h").cast(pl.Float64).fill_null(0.0)
+        im24 = pl.col("item_msgs_24h").cast(pl.Float64).fill_null(0.0)
+        im_all = pl.col("item_msgs_all").cast(pl.Float64).fill_null(0.0)
+        iu24 = pl.col("item_views_unique_24h").cast(pl.Float64).fill_null(0.0)
+        iu168 = pl.col("item_views_unique_168h").cast(pl.Float64).fill_null(0.0)
+        imu24 = pl.col("item_msgs_unique_24h").cast(pl.Float64).fill_null(0.0)
+        ivpu24 = pl.col("item_views_per_user_24h").cast(pl.Float64).fill_null(0.0)
+        impu_all = pl.col("item_msgs_per_user_all").cast(pl.Float64).fill_null(0.0)
+        aim_pu24 = pl.col("anchor_views_per_user_24h").cast(pl.Float64).fill_null(0.0)
+        ims_age = pl.col("item_msgs_age_last_h").cast(pl.Float64).fill_null(9999.0).clip(0.0, 9999.0)
+        i_age = pl.col("item_age_last_h").cast(pl.Float64).fill_null(9999.0).clip(0.0, 9999.0)
+        a_age = pl.col("anchor_age_last_h").cast(pl.Float64).fill_null(9999.0).clip(0.0, 9999.0)
+        ams_age = pl.col("anchor_msgs_age_last_h").cast(pl.Float64).fill_null(9999.0).clip(0.0, 9999.0)
+        accel3 = pl.col("item_views_accel_3_24").cast(pl.Float64).fill_null(0.0)
+        accel24 = pl.col("item_views_accel_24_168").cast(pl.Float64).fill_null(0.0)
+
+        def _q_rank_pct(expr: pl.Expr, *, descending: bool) -> pl.Expr:
+            return (
+                expr.rank("average", descending=descending).over("request_id")
+                / pl.len().over("request_id").cast(pl.Float64)
+            )
+
+        exprs.update(
+            {
+                "item_msgs_3h_per_view_3h": (im3 + 0.2) / (iv3 + 5.0),
+                "item_msgs_24h_per_view_24h": (im24 + 0.5) / (iv24 + 10.0),
+                "item_views_3h_share_24h": (iv3 + 0.5) / (iv24 + 2.0),
+                "item_views_6h_share_24h": (iv6 + 0.5) / (iv24 + 2.0),
+                "item_views_168h_share_all": (iv168 + 1.0) / (pl.col("item_views_all").cast(pl.Float64).fill_null(0.0) + 2.0),
+                "item_views_unique_ratio_24h": iu24 / (iv24 + 1.0),
+                "item_views_unique_ratio_168h": iu168 / (iv168 + 1.0),
+                "item_msgs_unique_ratio_24h": imu24 / (im24 + 1.0),
+                "item_return_views_24h": (iv24 - iu24).clip(lower_bound=0.0),
+                "item_return_views_per_user_24h": (iv24 - iu24).clip(lower_bound=0.0) / (iu24 + 1.0),
+                "item_views_per_user_logratio_anchor_24h": (
+                    (ivpu24 + 1.0).log() - (aim_pu24 + 1.0).log()
+                ),
+                "item_msgs_per_user_logratio_anchor_24h": (
+                    (impu_all + 1.0).log() - (aim_pu24 + 1.0).log()
+                ),
+                "item_age_last_h_diff_anchor": i_age - a_age,
+                "item_msgs_age_last_h_diff_anchor": ims_age - ams_age,
+                "item_msgs_age_last_rank_pct_q": _q_rank_pct(ims_age, descending=False),
+                "item_views_3h_rank_pct_q": _q_rank_pct(iv3, descending=True),
+                "item_views_24h_rank_pct_q": _q_rank_pct(iv24, descending=True),
+                "item_views_accel_3_24_diff_qmean": accel3 - accel3.mean().over("request_id"),
+                "item_views_accel_24_168_diff_qmean": accel24 - accel24.mean().over("request_id"),
+                "item_msgs_age_last_diff_qmean": ims_age - ims_age.mean().over("request_id"),
+                "item_live_rank_pct_q": _q_rank_pct(
+                    (im3 + 0.2) / (iv3 + 5.0) * (iv3 + 1.0).log1p(), descending=True
+                ),
+            }
+        )
     new_names = [name for name in exprs if name not in feature_cols]
     pool = pool.with_columns(
         [
@@ -550,6 +683,38 @@ def _file_sha256(path: Path) -> str | None:
     return h.hexdigest()
 
 
+def _src_tree_sha256() -> str:
+    """Хэш всех python-файлов src/avito_i2i (влияют на сборку признаков)."""
+    h = hashlib.sha256()
+    src_dir = ROOT / "src" / "avito_i2i"
+    for path in sorted(src_dir.rglob("*.py")):
+        h.update(str(path.relative_to(ROOT)).encode("utf-8"))
+        h.update(b"\0")
+        h.update(path.read_bytes())
+        h.update(b"\0")
+    return h.hexdigest()
+
+
+def _data_file_meta(data_cfg: dict) -> dict[str, dict[str, int]]:
+    """Размер и mtime (ns) входных parquet-файлов для инвалидации кэша."""
+    out: dict[str, dict[str, int]] = {}
+    for key in ("catalog_filename", "history_filename"):
+        name = data_cfg.get(key)
+        if not name:
+            continue
+        try:
+            p = data_file(str(name))
+        except Exception:  # noqa: BLE001
+            p = ROOT / "data" / str(name)
+        if p.exists():
+            st = p.stat()
+            out[str(name)] = {
+                "size": int(st.st_size),
+                "mtime_ns": int(st.st_mtime_ns),
+            }
+    return out
+
+
 def _cache_signature(
     cand_cfg: dict,
     ranker_cfg: dict,
@@ -557,7 +722,7 @@ def _cache_signature(
     val_cfg: dict,
     data_cfg: dict,
 ) -> str:
-    """Детерминированный отпечаток конфига, влияющего на dataset_cache."""
+    """Детерминированный отпечаток конфига, кода и данных для dataset_cache."""
     payload = {
         "cutoff_hours": float(cutoff_hours),
         "validation": val_cfg,
@@ -574,18 +739,24 @@ def _cache_signature(
                 "short_activity_windows",
                 "user_activity_features",
                 "liveness_features",
+                "group_affinity_features",
             )
         },
+        "src_sha256": _src_tree_sha256(),
+        "data_files": _data_file_meta(data_cfg),
     }
-    for key in ("extra_ranking", "extra_rank_feature"):
-        extra_cfg = cand_cfg.get(key) if isinstance(cand_cfg, dict) else None
-        if key == "extra_rank_feature":
-            extra_cfg = ranker_cfg.get(key)
-        if isinstance(extra_cfg, dict) and extra_cfg.get("path"):
+    for extra_cfg in _extra_ranking_cfgs(cand_cfg):
+        if extra_cfg.get("path"):
             p = Path(str(extra_cfg["path"])).expanduser()
             if not p.is_absolute():
                 p = ROOT / p
             payload.setdefault("files", {})[str(extra_cfg["path"])] = _file_sha256(p)
+    extra_cfg = ranker_cfg.get("extra_rank_feature")
+    if isinstance(extra_cfg, dict) and extra_cfg.get("path"):
+        p = Path(str(extra_cfg["path"])).expanduser()
+        if not p.is_absolute():
+            p = ROOT / p
+        payload.setdefault("files", {})[str(extra_cfg["path"])] = _file_sha256(p)
     raw = json.dumps(payload, sort_keys=True, ensure_ascii=False, default=str)
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
@@ -755,7 +926,7 @@ def main(argv: list[str] | None = None) -> int:
     ):
         raise SystemExit(f"Неизвестный ranker.kind: {ranker_cfg.get('kind')!r}")
     feature_set = str(ranker_cfg.get("feature_set", "v1"))
-    extra_ranking_cfg = cand_cfg.get("extra_ranking")
+    extra_ranking_cfgs = _extra_ranking_cfgs(cand_cfg)
     extra_rank_feature_cfg = ranker_cfg.get("extra_rank_feature")
     seq_graph_cfg = ranker_cfg.get("extra_seq_graph")
 
@@ -852,16 +1023,23 @@ def main(argv: list[str] | None = None) -> int:
         meta = json.loads(meta_path.read_text(encoding="utf-8"))
         feature_cols = meta["feature_cols"]
         stored_sig = meta.get("cache_signature")
+        stored_ver = int(meta.get("cache_signature_version", 1))
         if stored_sig is None:
             print(
                 "  WARNING: legacy dataset_cache без cache_signature — совместимость не проверяется",
                 flush=True,
             )
-        elif stored_sig != cache_signature:
+        elif stored_ver >= 2 and stored_sig != cache_signature:
             raise SystemExit(
-                f"dataset_cache {cache_path} не соответствует конфигу "
+                f"dataset_cache {cache_path} не соответствует конфигу/коду/данным "
                 f"(signature {stored_sig[:12]} != {cache_signature[:12]}); "
                 "удалите кэш или укажите новый dataset_cache"
+            )
+        elif stored_ver < 2:
+            print(
+                "  WARNING: legacy dataset_cache (cache_signature v1) — "
+                "проверка версии src/ и метаданных данных не выполнялась",
+                flush=True,
             )
         print(
             f"  датасет загружен из кэша: {cache_path} "
@@ -919,6 +1097,7 @@ def main(argv: list[str] | None = None) -> int:
         snapshot_cutoff_us = cutoff_us - int(lag * US_PER_HOUR)
         anchor_ids = positive_requests["anchor_item_id"].unique().to_list()
         graph_version = str(i2i_cfg.get("graph_version", "v1"))
+        i2i_graph_extra = bool(i2i_cfg.get("event_type_features", False))
         if graph_version == "v2":
             graph = build_i2i_graph_weighted(
                 history_path,
@@ -929,6 +1108,7 @@ def main(argv: list[str] | None = None) -> int:
                 anchor_item_ids=anchor_ids,
                 event_weights=i2i_cfg.get("event_weights"),
                 older_window_weight=float(i2i_cfg.get("older_window_weight", 0.0)),
+                event_type_features=i2i_graph_extra,
             )
         else:
             graph = builders.graph(
@@ -987,14 +1167,19 @@ def main(argv: list[str] | None = None) -> int:
             [hist_rankings, exp_rankings, i2i_rankings, loc_rankings, grp_rankings],
             top_k=top_k,
         )
-        if extra_ranking_cfg:
-            extra_rankings, extra_feat = _load_extra_ranking(extra_ranking_cfg, positive_requests)
-            pool_rankings = _merge_extra_rankings(pool_rankings, extra_rankings)
-            print(
-                f"    extra_ranking: {extra_ranking_cfg.get('path')} top_k={extra_ranking_cfg.get('top_k', 50)} "
-                f"({time.time() - t0:.1f}с)",
-                flush=True,
-            )
+        extra_loaded: list[tuple[dict, pl.DataFrame]] = []
+        extra_optional_cols: list[str] = []
+        if extra_ranking_cfgs:
+            for extra_cfg in extra_ranking_cfgs:
+                extra_rankings, extra_feat = _load_extra_ranking(extra_cfg, positive_requests)
+                pool_rankings = _merge_extra_rankings(pool_rankings, extra_rankings)
+                extra_loaded.append((extra_cfg, extra_feat))
+                print(
+                    f"    extra_ranking[{extra_cfg.get('feature_prefix', 'svd')}]: "
+                    f"{extra_cfg.get('path')} top_k={extra_cfg.get('top_k', 50)} "
+                    f"({time.time() - t0:.1f}с)",
+                    flush=True,
+                )
         rid_flat: list[str] = []
         item_flat: list[int] = []
         for rid, items in pool_rankings.items():
@@ -1014,6 +1199,8 @@ def main(argv: list[str] | None = None) -> int:
                 "request_id",
                 "user_id",
                 "anchor_item_id",
+                "anchor_microcat_id",
+                "anchor_region_id",
                 "anchor_location_id",
             ]
         )
@@ -1031,11 +1218,14 @@ def main(argv: list[str] | None = None) -> int:
             pl.col("rel").fill_null(0)
         )
 
-        if extra_ranking_cfg:
-            if extra_feat is None:
-                extra_rankings, extra_feat = _load_extra_ranking(extra_ranking_cfg, positive_requests)
-            prefix = str(extra_ranking_cfg.get("feature_prefix", "svd"))
+        for extra_cfg, extra_feat in extra_loaded:
+            prefix = str(extra_cfg.get("feature_prefix", "svd"))
             rank_col = f"{prefix}_rank"
+            optional_here = [
+                c
+                for c in extra_feat.columns
+                if c.startswith(f"{prefix}_") and c != rank_col
+            ]
             pool = pool.join(extra_feat, on=["request_id", "item_id"], how="left").with_columns(
                 [
                     pl.col(rank_col).is_not_null().cast(pl.Int8).alias(f"in_{prefix}"),
@@ -1043,9 +1233,13 @@ def main(argv: list[str] | None = None) -> int:
                         f"{prefix}_rank_capped"
                     ),
                 ]
+                + [pl.col(c).fill_null(0).cast(pl.Float32) for c in optional_here]
             ).with_columns(
                 (1.0 / (1.0 + pl.col(f"{prefix}_rank_capped"))).cast(pl.Float32).alias(f"{prefix}_rr")
             ).drop(rank_col)
+            for c in optional_here:
+                if c not in extra_optional_cols:
+                    extra_optional_cols.append(c)
             del extra_feat
 
         # Признаки истории: ранг по score + score/n_events/n_fav/age_h.
@@ -1093,6 +1287,7 @@ def main(argv: list[str] | None = None) -> int:
                 "exp_score",
                 "exp_support",
                 "exp_max_cnt",
+                "exp_max_co_weight",
             ]
         )
         pool = pool.join(exp_feat, on=["request_id", "item_id"], how="left").with_columns(
@@ -1112,17 +1307,35 @@ def main(argv: list[str] | None = None) -> int:
         has_i2i_weight = "co_weight" in graph.columns
         if has_i2i_weight:
             gf_cols.append(pl.col("co_weight").alias("i2i_co_weight"))
+        i2i_extra_cols: list[str] = []
+        has_event_type_weights = "co_msg_weight" in graph.columns
+        if has_event_type_weights:
+            i2i_extra_cols = [
+                "i2i_co_msg_weight",
+                "i2i_co_fav_weight",
+                "i2i_co_view_weight",
+            ]
+            gf_cols += [
+                pl.col("co_msg_weight").alias("i2i_co_msg_weight"),
+                pl.col("co_fav_weight").alias("i2i_co_fav_weight"),
+                pl.col("co_view_weight").alias("i2i_co_view_weight"),
+            ]
         graph_feat = graph_sorted.select(gf_cols)
         pool = pool.join(graph_feat, on=["anchor_item_id", "item_id"], how="left").with_columns(
             pl.col("rank_i2i").is_not_null().cast(pl.Int8).alias("in_i2i")
         )
         if has_i2i_weight:
             pool = pool.with_columns(pl.col("i2i_co_weight").fill_null(0.0))
+        if has_event_type_weights:
+            pool = pool.with_columns(
+                [pl.col(c).fill_null(0.0) for c in i2i_extra_cols]
+            )
 
         # Опциональное короткое окно co-visitation как дополнительные признаки
         # (H-036): не меняет состав пула, но даёт ранкеру свежий i2i/expansion сигнал.
         short_graph_cfg = cand_cfg.get("extra_short_graph")
         short_feature_cols: list[str] = []
+        short_graph_extra_cols: list[str] = []
         if short_graph_cfg:
             short_w = float(short_graph_cfg.get("window_hours", 24))
             short_lag = float(short_graph_cfg.get("snapshot_lag_hours", 0))
@@ -1165,6 +1378,7 @@ def main(argv: list[str] | None = None) -> int:
                     pl.col("exp_score").alias("exp_score24"),
                     pl.col("exp_support").alias("exp_support24"),
                     pl.col("exp_max_cnt").alias("exp_max_cnt24"),
+                    pl.col("exp_max_co_weight").alias("exp_max_co_weight24"),
                 ]
             )
             pool = pool.join(short_exp_feat, on=["request_id", "item_id"], how="left")
@@ -1177,6 +1391,9 @@ def main(argv: list[str] | None = None) -> int:
                 flush=True,
             )
             del short_exp_table, short_exp_feat
+            short_event_type_features = bool(
+                short_graph_cfg.get("event_type_features", False)
+            )
             short_graph = build_i2i_graph_weighted(
                 history_path,
                 catalog,
@@ -1186,6 +1403,7 @@ def main(argv: list[str] | None = None) -> int:
                 anchor_item_ids=anchor_ids,
                 event_weights=short_weights,
                 older_window_weight=0.0,
+                event_type_features=short_event_type_features,
             )
             short_graph_sorted = short_graph.sort(
                 ["anchor_item_id", "co_weight", "item_id"],
@@ -1193,19 +1411,33 @@ def main(argv: list[str] | None = None) -> int:
             ).with_columns(
                 pl.col("item_id").cum_count().over("anchor_item_id").alias("rank_i2i24")
             )
-            short_graph_feat = short_graph_sorted.select(
-                [
-                    "anchor_item_id",
-                    "item_id",
-                    pl.col("co_weight").alias("i2i_co_weight_24h"),
-                    pl.col("co_count").alias("i2i_co_count_24h"),
-                    "rank_i2i24",
+            short_gf_cols = [
+                "anchor_item_id",
+                "item_id",
+                pl.col("co_weight").alias("i2i_co_weight_24h"),
+                pl.col("co_count").alias("i2i_co_count_24h"),
+                "rank_i2i24",
+            ]
+            if "co_msg_weight" in short_graph.columns:
+                short_graph_extra_cols = [
+                    "i2i_co_msg_weight_24h",
+                    "i2i_co_fav_weight_24h",
+                    "i2i_co_view_weight_24h",
                 ]
-            )
+                short_gf_cols += [
+                    pl.col("co_msg_weight").alias("i2i_co_msg_weight_24h"),
+                    pl.col("co_fav_weight").alias("i2i_co_fav_weight_24h"),
+                    pl.col("co_view_weight").alias("i2i_co_view_weight_24h"),
+                ]
+            short_graph_feat = short_graph_sorted.select(short_gf_cols)
             pool = pool.join(short_graph_feat, on=["anchor_item_id", "item_id"], how="left")
             pool = pool.with_columns(
                 pl.col("rank_i2i24").is_not_null().cast(pl.Int8).alias("in_i2i24")
             )
+            if short_graph_extra_cols:
+                pool = pool.with_columns(
+                    [pl.col(c).fill_null(0.0) for c in short_graph_extra_cols]
+                )
             print(
                 f"    short i2i: {short_graph.height} рёбер ({time.time() - t0:.1f}с)",
                 flush=True,
@@ -1217,17 +1449,19 @@ def main(argv: list[str] | None = None) -> int:
                 "exp_score24",
                 "exp_support24",
                 "exp_max_cnt24",
+                "exp_max_co_weight24",
                 "in_i2i24",
                 "rank_i2i24",
                 "i2i_co_weight_24h",
                 "i2i_co_count_24h",
-            ]
+            ] + list(short_graph_extra_cols)
             pool = pool.with_columns(
                 [
                     pl.col("rank_exp24").fill_null(RANK_SENTINEL),
                     pl.col("exp_score24").fill_null(0.0),
                     pl.col("exp_support24").fill_null(0),
                     pl.col("exp_max_cnt24").fill_null(0),
+                    pl.col("exp_max_co_weight24").fill_null(0.0),
                     pl.col("rank_i2i24").fill_null(RANK_SENTINEL),
                     pl.col("i2i_co_weight_24h").fill_null(0.0),
                     pl.col("i2i_co_count_24h").fill_null(0),
@@ -1264,13 +1498,46 @@ def main(argv: list[str] | None = None) -> int:
             how="left",
         )
 
-        # Совпадение локации кандидата с anchor.
+        # Совпадение локации кандидата с anchor + опциональные гео-признаки.
         cat_loc = catalog.select(["item_id", "location_id"]).rename({"location_id": "cand_location_id"})
         pool = pool.join(cat_loc, on="item_id", how="left").with_columns(
             (pl.col("cand_location_id") == pl.col("anchor_location_id"))
             .cast(pl.Int8)
             .alias("loc_match")
-        ).drop("cand_location_id", "anchor_location_id")
+        )
+        affinity_feature_cols: list[str] = []
+        group_affinity_enabled = bool(ranker_cfg.get("group_affinity_features"))
+        if group_affinity_enabled:
+            print("  строю group_affinity_features (локация пользователя + размеры групп) ...", flush=True)
+            group_stats = build_catalog_group_stats(catalog).rename(
+                {
+                    "microcat_id": "anchor_microcat_id",
+                    "region_id": "anchor_region_id",
+                    "location_id": "cand_location_id",
+                }
+            )
+            pool = pool.join(
+                group_stats,
+                on=["anchor_microcat_id", "anchor_region_id", "cand_location_id"],
+                how="left",
+            )
+            user_loc = build_user_location_affinity(
+                history_path,
+                positive_requests,
+                max_locations_per_request=50,
+            ).rename({"location_id": "cand_location_id"})
+            pool = pool.join(
+                user_loc,
+                on=["request_id", "cand_location_id"],
+                how="left",
+            )
+            affinity_feature_cols = list(CATALOG_GROUP_FEATURES) + list(
+                LOCATION_AFFINITY_FEATURES
+            )
+            pool = pool.with_columns(
+                [pl.col(c).fill_null(0.0).cast(pl.Float32) for c in affinity_feature_cols]
+            )
+        pool = pool.drop("cand_location_id", "anchor_location_id")
 
         v2_fill_cols: list[pl.Expr] = []
         v2_extra_cols: list[str] = []
@@ -1598,6 +1865,7 @@ def main(argv: list[str] | None = None) -> int:
             "exp_score",
             "exp_support",
             "exp_max_cnt",
+            "exp_max_co_weight",
             "in_i2i",
             "rank_i2i",
             "i2i_co_count",
@@ -1614,6 +1882,8 @@ def main(argv: list[str] | None = None) -> int:
             feature_cols = feature_cols + v2_extra_cols
         if has_i2i_weight:
             feature_cols.append("i2i_co_weight")
+        feature_cols = feature_cols + affinity_feature_cols
+        feature_cols = feature_cols + i2i_extra_cols
         feature_cols = feature_cols + short_feature_cols
         if user_activity_enabled and feature_set != "v2":
             feature_cols = feature_cols + list(USER_ACTIVITY_FEATURES)
@@ -1633,6 +1903,7 @@ def main(argv: list[str] | None = None) -> int:
                 pl.col("exp_score").fill_null(0.0),
                 pl.col("exp_support").fill_null(0),
                 pl.col("exp_max_cnt").fill_null(0),
+                pl.col("exp_max_co_weight").fill_null(0.0),
                 pl.col("i2i_co_count").fill_null(0),
                 pl.col("item_popularity").fill_null(0),
                 pl.col("anchor_popularity").fill_null(0),
@@ -1663,13 +1934,16 @@ def main(argv: list[str] | None = None) -> int:
                 "i2i_x_hist",
                 "hist_fav_flag",
             ]
-        if extra_ranking_cfg:
-            prefix = str(extra_ranking_cfg.get("feature_prefix", "svd"))
+        for extra_cfg in extra_ranking_cfgs:
+            prefix = str(extra_cfg.get("feature_prefix", "svd"))
             feature_cols = feature_cols + [
                 f"in_{prefix}",
                 f"{prefix}_rank_capped",
                 f"{prefix}_rr",
             ]
+        feature_cols = feature_cols + [
+            c for c in extra_optional_cols if c not in feature_cols
+        ]
         for c in feature_cols:
             pool = pool.with_columns(pl.col(c).cast(pl.Float32))
 
@@ -1690,6 +1964,7 @@ def main(argv: list[str] | None = None) -> int:
                         "feature_cols": feature_cols,
                         "feature_set": feature_set,
                         "cache_signature": cache_signature,
+                        "cache_signature_version": 2,
                     },
                     ensure_ascii=False,
                     indent=2,
@@ -1820,10 +2095,15 @@ def main(argv: list[str] | None = None) -> int:
     )
     pool = pool.join(fold_df, on="user_id", how="left", maintain_order="left")
 
-    X = pool.select(feature_cols).to_numpy().astype(np.float32)
-    y = pool["rel"].to_numpy().astype(np.int32)
-    qidx_arr = pool["qidx"].to_numpy().astype(np.int64)
-    fold_arr = pool["fold"].to_numpy().astype(np.int32)
+    X = pool.select(feature_cols).to_numpy().astype(np.float32, copy=False)
+    y = pool["rel"].to_numpy().astype(np.int32, copy=False)
+    qidx_arr = pool["qidx"].to_numpy().astype(np.int64, copy=False)
+    fold_arr = pool["fold"].to_numpy().astype(np.int32, copy=False)
+    n_rows = len(pool)
+    # Оставляем лёгкую таблицу для оценки/ранжирования и освобождаем
+    # признаковый DataFrame до обучения моделей (экономия ~4 ГБ RAM).
+    pool_eval = pool.select(["qidx", "item_id", "rel", "user_id"]).clone()
+    del pool
     max_neg = int(ranker_cfg.get("max_negatives_per_request", 25))
     if ranker_cfg.get("kind") == "lightgbm_lambdarank":
         model_specs = [dict(ranker_cfg, name=ranker_cfg.get("name", "lightgbm_lambdarank"))]
@@ -1875,7 +2155,7 @@ def main(argv: list[str] | None = None) -> int:
         objective = str(spec.get("objective", ranker_cfg.get("objective", "lambdarank")))
         seed_i = int(spec.get("seed", ranker_cfg.get("seed", 42)))
         rounds_i = int(spec.get("num_boost_round", ranker_cfg.get("num_boost_round", 150)))
-        oof_i = np.zeros(len(pool), dtype=np.float32)
+        oof_i = np.zeros(n_rows, dtype=np.float32)
         last_model_i = None
         if library == "catboost":
             from catboost import CatBoostClassifier, CatBoostRanker
@@ -2004,7 +2284,7 @@ def main(argv: list[str] | None = None) -> int:
             raise SystemExit("Число весов blend не совпадает с числом моделей")
         counts = np.bincount(qidx_arr)
         row_counts = np.maximum(counts[qidx_arr], 1)
-        z_sum = np.zeros(len(pool), dtype=np.float64)
+        z_sum = np.zeros(n_rows, dtype=np.float64)
         for name, weight in zip(names, blend_weights):
             sc64 = model_oof_scores[name].astype(np.float64)
             mean = np.bincount(qidx_arr, weights=sc64) / np.maximum(counts, 1)
@@ -2020,7 +2300,7 @@ def main(argv: list[str] | None = None) -> int:
 
     model_metrics: dict[str, dict[str, float]] = {}
     for name, scores_i in model_oof_scores.items():
-        rankings_i = _rankings_from_scores(pool, positive_requests, scores_i)
+        rankings_i = _rankings_from_scores(pool_eval, positive_requests, scores_i)
         metrics_i = evaluate_queries(
             rankings_i, relevant, k_ndcg=k_ndcg, k_recall=k_recall, total_queries=split.n_requests
         )
@@ -2035,7 +2315,7 @@ def main(argv: list[str] | None = None) -> int:
         )
 
     # OOF-ранжирование пула по score (tie — item_id).
-    rankings = _rankings_from_scores(pool, positive_requests, oof_scores)
+    rankings = _rankings_from_scores(pool_eval, positive_requests, oof_scores)
 
     metrics = evaluate_queries(
         rankings, relevant, k_ndcg=k_ndcg, k_recall=k_recall, total_queries=split.n_requests

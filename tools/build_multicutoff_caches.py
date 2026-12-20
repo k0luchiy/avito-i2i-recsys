@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import subprocess
 import sys
 import time
@@ -49,6 +50,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--reuse-sources", action="store_true")
     parser.add_argument("--top-secondary", type=int, default=50)
     parser.add_argument("--combined-prefix", default="archive50_short50")
+    parser.add_argument(
+        "--separate-extra-sources",
+        action="store_true",
+        help="не склеивать short24 и archive_msg, а передать два независимых extra_rankings",
+    )
+    parser.add_argument("--archive-top-k", type=int, default=150)
+    parser.add_argument("--anchor-seed-weight", type=float, default=None)
     parser.add_argument("--cache-prefix", default="multicutoff")
     parser.add_argument("--out-prefix", default="h046_train")
     parser.add_argument(
@@ -88,7 +96,11 @@ def main(argv: list[str] | None = None) -> int:
         pos.write_parquet(req_path)
         print(f"[multicutoff] split requests={split.n_requests} positive={split.n_positive_requests} targets={split.n_targets} -> {req_path}", flush=True)
 
-        short_path = out_base / f"short24_rrf_{tag}_top100.npz"
+        short_path = out_base / (
+            f"short24_rrf_{tag}_top100_v2.npz"
+            if args.separate_extra_sources
+            else f"short24_rrf_{tag}_top100.npz"
+        )
         if args.reuse_sources and short_path.exists():
             print(f"[multicutoff] reuse {short_path}", flush=True)
         else:
@@ -104,50 +116,91 @@ def main(argv: list[str] | None = None) -> int:
                     "--out", str(short_path),
                 ]
             )
-        archive_path = out_base / f"archive_msg_{tag}_top100.npz"
+        archive_top_k = int(args.archive_top_k) if args.separate_extra_sources else 100
+        archive_path = out_base / (
+            f"archive_msg_{tag}_top{archive_top_k}.npz"
+            if not args.separate_extra_sources
+            else f"archive_msg_{tag}_top{archive_top_k}_v2.npz"
+        )
         if args.reuse_sources and archive_path.exists():
             print(f"[multicutoff] reuse {archive_path}", flush=True)
         else:
-            _run(
-                [
-                    sys.executable, "tools/build_archive_msg_ranking.py",
-                    "--config", str(req_cfg),
-                    "--requests", str(req_path),
-                    "--cutoff-hours", str(cutoff_hours),
-                    "--out", str(archive_path),
-                ]
-            )
-        combined_path = out_base / f"{args.combined_prefix}_{tag}_top150.npz"
-        _run(
-            [
-                sys.executable, "tools/combine_extra_rankings.py",
-                "--primary", str(short_path),
-                "--secondary", str(archive_path),
-                "--top-primary", "50",
-                "--top-secondary", str(args.top_secondary),
-                "--out", str(combined_path),
+            archive_cmd = [
+                sys.executable, "tools/build_archive_msg_ranking.py",
+                "--config", str(req_cfg),
+                "--requests", str(req_path),
+                "--cutoff-hours", str(cutoff_hours),
+                "--out", str(archive_path),
             ]
-        )
-
+            if args.separate_extra_sources:
+                archive_cmd += ["--top-k", str(archive_top_k)]
+                if args.anchor_seed_weight is not None:
+                    archive_cmd += [
+                        "--anchor-seed-weight",
+                        str(float(args.anchor_seed_weight)),
+                    ]
+            _run(archive_cmd)
         cache_rel = f"cache/{args.cache_prefix}_{tag}.parquet"
         cache_abs = ROOT / "artifacts" / cache_rel
         meta_abs = cache_abs.with_suffix(cache_abs.suffix + ".meta.json")
         for p in (cache_abs, meta_abs):
             if p.exists():
                 p.unlink()
-        _run(
-            [
-                sys.executable, "tools/evaluate_ranker.py", str(cfg_path),
-                "--cache-only",
-                "--set", f"candidates.cutoff_hours={int(h)}",
-                "--set", f"candidates.extra_ranking.path={combined_path.relative_to(ROOT)}",
-                "--set", f"ranker.dataset_cache={cache_rel}",
-            ]
-        )
+        if args.separate_extra_sources:
+            short_rel = str(short_path.relative_to(ROOT))
+            arch_rel = str(archive_path.relative_to(ROOT))
+            tmp_cfg = out_base / f"_tmp_cfg_{tag}.py"
+            base_rel = os.path.relpath(cfg_path, tmp_cfg.parent)
+            tmp_cfg.write_text(
+                "\n".join(
+                    [
+                        f'_base_ = ["{base_rel}"]',
+                        "candidates = dict(",
+                        f"    cutoff_hours={int(h)},",
+                        "    extra_ranking=None,",
+                        "    extra_rankings=[",
+                        f'        dict(path="{short_rel}", top_k=50, feature_prefix="shortsrc"),',
+                        f'        dict(path="{arch_rel}", top_k=100, feature_prefix="arch"),',
+                        "    ],",
+                        ")",
+                        f'ranker = dict(dataset_cache="{cache_rel}")',
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            _run(
+                [
+                    sys.executable, "tools/evaluate_ranker.py", str(tmp_cfg),
+                    "--cache-only",
+                ]
+            )
+        else:
+            combined_path = out_base / f"{args.combined_prefix}_{tag}_top150.npz"
+            _run(
+                [
+                    sys.executable, "tools/combine_extra_rankings.py",
+                    "--primary", str(short_path),
+                    "--secondary", str(archive_path),
+                    "--top-primary", "50",
+                    "--top-secondary", str(args.top_secondary),
+                    "--out", str(combined_path),
+                ]
+            )
+            _run(
+                [
+                    sys.executable, "tools/evaluate_ranker.py", str(cfg_path),
+                    "--cache-only",
+                    "--set", f"candidates.cutoff_hours={int(h)}",
+                    "--set", f"candidates.extra_ranking.path={combined_path.relative_to(ROOT)}",
+                    "--set", f"ranker.dataset_cache={cache_rel}",
+                ]
+            )
 
         meta = json.loads(meta_abs.read_text())["feature_cols"]
         df = pl.read_parquet(cache_abs)
-        df2, derived = _add_derived_features(df, meta, "v3")
+        derived_version = str(cfg.get("ranker", {}).get("derived_features") or "v3")
+        df2, derived = _add_derived_features(df, meta, derived_version)
         all_feat = meta + derived
         if ref_feature_cols is not None and all_feat != ref_feature_cols:
             raise SystemExit(
@@ -162,7 +215,7 @@ def main(argv: list[str] | None = None) -> int:
             json.dumps(
                 {
                     "feature_cols": all_feat,
-                    "derived_features": "v3",
+                    "derived_features": derived_version,
                     "cutoff_hours": h,
                     "cache_signature": json.loads(meta_abs.read_text()).get("cache_signature"),
                 },

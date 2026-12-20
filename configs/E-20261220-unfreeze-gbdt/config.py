@@ -1,0 +1,67 @@
+_base_ = ["../E-20261219-multicutoff-top150/config.py"]
+
+experiment = dict(
+    id="E-20261220-unfreeze-gbdt",
+    hypothesis="H-056",
+    owner="koluchiy",
+    seed=42,
+    baseline="E-20261219-multicutoff-top150",
+    status="planned",
+    decision=None,
+)
+
+ranker = dict(
+    models=[
+        dict(
+            name="lgb_lambdarank",
+            library="lightgbm",
+            objective="lambdarank",
+            seed=42,
+            num_boost_round=1000,
+            learning_rate=0.03,
+            num_leaves=127,
+            min_child_samples=30,
+            subsample=0.8,
+            colsample_bytree=0.8,
+        ),
+        dict(
+            name="lgb_binary",
+            library="lightgbm",
+            objective="binary",
+            seed=43,
+            num_boost_round=1000,
+            learning_rate=0.03,
+            num_leaves=127,
+            min_child_samples=30,
+            subsample=0.8,
+            colsample_bytree=0.8,
+        ),
+        dict(
+            name="cat_yetirank",
+            library="catboost",
+            objective="yetirank",
+            seed=44,
+            num_boost_round=1000,
+            learning_rate=0.03,
+            depth=7,
+            l2_leaf_reg=5.0,
+            subsample=0.8,
+            rsm=0.8,
+            border_count=127,
+        ),
+        dict(
+            name="cat_binary",
+            library="catboost",
+            objective="binary",
+            seed=45,
+            num_boost_round=1000,
+            learning_rate=0.03,
+            depth=7,
+            l2_leaf_reg=5.0,
+            subsample=0.8,
+            rsm=0.8,
+            border_count=127,
+        ),
+    ],
+    blend=dict(kind="zscore_avg", weights=[1.0, 1.0, 1.0, 1.0]),
+)
